@@ -243,6 +243,10 @@
 | R-8 崩溃门禁 `no acknowledged writes` 偶发 | ⏳ 已实证 2/20，登记 flaky | — |
 | 计划状态表（`plan:61` 的窗口声称） | ✅ 已订正 | `460b0a9` |
 
+> **2026-12-02 增量**：C-14 / C-17 / R-9 / X-6 已在工作树修复（未提交），
+> 计划与验证记录见 [`2026-12-02-stability-resource-readwrite-hardening.md`](../plans/2026-12-02-stability-resource-readwrite-hardening.md)。
+> 其余开放项（C-17 计数外露、R-3、R-5/R-6/R-7/R-8、X-2~X-5）状态不变。
+
 ## 6. 第二轮并发/异常/资源审查新增发现（基线 `460b0a9`，均经主会话第一手复核）
 
 ### C-11｜close/强制锚点被「内容指纹去重」短路——delta 未清、marker 不前移（既有缺陷）

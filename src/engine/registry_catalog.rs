@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -292,10 +293,27 @@ impl<V: Clone> CatalogLruMap<V> {
         let mut used_bytes = self.used_bytes.load(Ordering::Relaxed);
         let mut by_touch = slots
             .iter()
-            .map(|(root, slot)| (root.clone(), slot.touch))
+            .map(|(root, slot)| (root.clone(), slot.touch, slot.approx_bytes))
             .collect::<Vec<_>>();
-        by_touch.sort_unstable_by_key(|(_, touch)| *touch);
-        for (root, _) in by_touch {
+        // C-14（edge-hardening 复核）：单条目自身超过字节预算时，字节水位
+        // 不可能靠淘汰其它小条目满足；按纯 touch 序淘汰会先清空所有更小的
+        // 条目，只为留下一个巨条目，缓存长期塌缩到 1 条（随后每次小条目
+        // 插入又立即被淘汰，退化为持续重读 series.bin）。这里在超预算时
+        // 优先淘汰「自身大于预算」的条目（同类仍按 LRU），再按 LRU 淘汰
+        // 小条目；只剩最后一条时保留（单巨条目允许越界）。这样既保护小
+        // 条目，也保持缓存内存上界，不把预算异常配置变成无界缓存。
+        if bytes_over && self.budget_bytes > 0 {
+            by_touch.sort_unstable_by(|left, right| {
+                let left_oversized = left.2 > self.budget_bytes;
+                let right_oversized = right.2 > self.budget_bytes;
+                right_oversized
+                    .cmp(&left_oversized)
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+        } else {
+            by_touch.sort_unstable_by_key(|(_, touch, _)| *touch);
+        }
+        for (root, _, _) in by_touch {
             let count_satisfied = !count_over || slots.len() <= count_water_mark;
             let bytes_satisfied = !bytes_over || used_bytes <= bytes_water_mark;
             if (count_satisfied && bytes_satisfied) || slots.len() <= 1 {
@@ -325,7 +343,10 @@ impl<V: Clone> CatalogLruMap<V> {
 #[derive(Default)]
 pub(super) struct CatalogEntryCache {
     entries: CatalogLruMap<Option<PersistedRegistryCatalogEntry>>,
-    series: CatalogLruMap<Vec<crate::engine::segment::PersistedSeries>>,
+    /// `Arc` 共享：命中时只做一次引用计数递增，避免在全局 `slots` 锁内
+    /// 深拷贝整段 `series.bin` 元数据（X-6）。段不可变，缓存值一旦构建
+    /// 就不再修改，`Arc` 共享是安全的。
+    series: CatalogLruMap<Arc<Vec<crate::engine::segment::PersistedSeries>>>,
 }
 
 /// entries 槽位的估算字节（该 map 无字节预算，仅 used_bytes 观测口径）：
@@ -426,7 +447,7 @@ impl CatalogEntryCache {
     fn get_or_load_series(
         &self,
         root: &Path,
-    ) -> Result<Vec<crate::engine::segment::PersistedSeries>> {
+    ) -> Result<Arc<Vec<crate::engine::segment::PersistedSeries>>> {
         if let Some(cached) = self.series.get(root) {
             return Ok(cached);
         }
@@ -451,8 +472,9 @@ impl CatalogEntryCache {
             Err(err) => return Err(err),
         };
         let approx_bytes = saturating_u64_from_usize(estimated_series_bytes(&loaded));
+        let loaded = Arc::new(loaded);
         self.series
-            .insert(root.to_path_buf(), loaded.clone(), approx_bytes);
+            .insert(root.to_path_buf(), Arc::clone(&loaded), approx_bytes);
         Ok(loaded)
     }
 }
@@ -496,11 +518,24 @@ impl CatalogPersistMemo {
         let mut state = CatalogPersistMemoState::default();
         if let Some(snapshot_path) = snapshot_path {
             let checkpoint_seq = read_catalog_checkpoint_marker_seq(snapshot_path).unwrap_or(0);
-            let max_delta_seq = list_catalog_delta_files(snapshot_path)
-                .last()
-                .map(|(seq, _)| *seq)
-                .unwrap_or(0);
+            let delta_files = list_catalog_delta_files(snapshot_path);
+            let max_delta_seq = delta_files.last().map(|(seq, _)| *seq).unwrap_or(0);
             state.next_seq = checkpoint_seq.max(max_delta_seq).saturating_add(1);
+
+            // R-9（edge-hardening 复核）：盘上未合并的 delta 必须在重启后
+            // 继续计入合并阈值，否则每次重启都把计数清零，delta 数可跨
+            // 会话累积到约两倍上限（内存占用有界但翻倍，且每拍指纹重算
+            // 覆盖更多 delta）。
+            let unabsorbed = delta_files
+                .iter()
+                .filter(|(seq, _)| *seq > checkpoint_seq)
+                .collect::<Vec<_>>();
+            state.deltas_since_checkpoint = saturating_u64_from_usize(unabsorbed.len());
+            state.delta_bytes_since_checkpoint = unabsorbed
+                .iter()
+                .filter_map(|(_, path)| std::fs::metadata(path).ok())
+                .map(|metadata| metadata.len())
+                .fold(0u64, u64::saturating_add);
         }
         Self {
             state: Mutex::new(state),
@@ -1488,14 +1523,21 @@ fn build_series_fingerprint_from_sources(
     sources: &[PersistedRegistryCatalogSource],
     entry_cache: &CatalogEntryCache,
 ) -> Result<PersistedRegistrySeriesFingerprint> {
-    let mut series_by_id = BTreeMap::<SeriesId, crate::engine::segment::PersistedSeries>::new();
+    // 先把所有段的 series 元数据以 `Arc` 取到手，再在锁外做冲突检测与
+    // 指纹计算。缓存命中只克隆 `Arc`，不会在 `CatalogLruMap` 的全局锁内
+    // 深拷贝 `Vec<PersistedSeries>`（X-6）。
+    let mut loaded_segments = Vec::with_capacity(sources.len());
+    for source in sources {
+        loaded_segments.push(entry_cache.get_or_load_series(&source.root)?);
+    }
+
+    let mut series_by_id = BTreeMap::<SeriesId, &crate::engine::segment::PersistedSeries>::new();
     let mut series_id_by_key = BTreeMap::<(String, Vec<Label>), SeriesId>::new();
 
-    for source in sources {
-        // N9c：series 元数据按 root 缓存（段不可变）——validate 不命中期间
-        // 每拍 persist 的全量 series.bin 重读是 flush 线程残余负载根因。
-        let segment_series = entry_cache.get_or_load_series(&source.root)?;
-        for series in segment_series {
+    // N9c：series 元数据按 root 缓存（段不可变）——validate 不命中期间
+    // 每拍 persist 的全量 series.bin 重读是 flush 线程残余负载根因。
+    for segment_series in &loaded_segments {
+        for series in segment_series.iter() {
             match series_by_id.get(&series.series_id) {
                 Some(existing)
                     if existing.metric == series.metric && existing.labels == series.labels => {}
@@ -1523,7 +1565,7 @@ fn build_series_fingerprint_from_sources(
         }
     }
 
-    Ok(fingerprint_series(series_by_id.values()))
+    Ok(fingerprint_series(series_by_id.values().copied()))
 }
 
 fn indexed_segment_series_ids(indexed_segments: &[IndexedSegment]) -> Vec<SeriesId> {
@@ -1807,7 +1849,13 @@ mod catalog_entry_cache_tests {
 
         let cache = CatalogEntryCache::with_capacity(0, 0);
         assert!(cache.get_or_build(&source).unwrap().is_some());
-        assert_eq!(cache.get_or_load_series(&root).unwrap().len(), 1);
+        let first_series = cache.get_or_load_series(&root).unwrap();
+        let second_series = cache.get_or_load_series(&root).unwrap();
+        assert_eq!(first_series.len(), 1);
+        assert!(
+            Arc::ptr_eq(&first_series, &second_series),
+            "cache hits must share the Arc instead of deep-copying series metadata"
+        );
         assert_eq!(cache.entries_len(), 1);
         assert_eq!(cache.series_len(), 1);
 
@@ -1839,6 +1887,41 @@ mod catalog_entry_cache_tests {
         );
     }
 
+    /// R-9（edge-hardening 复核）：重启后必须把盘上未被 checkpoint 吸收的
+    /// delta 数/字节数恢复到备忘，否则合并阈值每次重启都从 0 起算，delta
+    /// 可跨会话累积到约两倍上限。
+    #[test]
+    fn catalog_persist_memo_restores_unabsorbed_delta_counters() {
+        let temp_dir = TempDir::new().unwrap();
+        let snapshot_path = temp_dir.path().join("series_index.bin");
+        let delta_dir = catalog_delta_dir_path(&snapshot_path);
+        std::fs::create_dir_all(&delta_dir).unwrap();
+
+        // seq 1 已被 checkpoint 吸收；seq 2/3 是未吸收 delta。
+        std::fs::write(delta_dir.join("00000000000000000001.delta.json"), b"{}").unwrap();
+        std::fs::write(delta_dir.join("00000000000000000002.delta.json"), b"12345").unwrap();
+        std::fs::write(
+            delta_dir.join("00000000000000000003.delta.json"),
+            b"1234567",
+        )
+        .unwrap();
+        let marker = PersistedRegistryCatalogCheckpointMarker {
+            version: REGISTRY_CATALOG_DELTA_FILE_VERSION,
+            checkpoint_seq: 1,
+        };
+        std::fs::write(
+            catalog_checkpoint_marker_path(&snapshot_path),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+
+        let memo = CatalogPersistMemo::from_disk(Some(&snapshot_path));
+        let state = memo.state.lock();
+        assert_eq!(state.next_seq, 4);
+        assert_eq!(state.deltas_since_checkpoint, 2);
+        assert_eq!(state.delta_bytes_since_checkpoint, 12);
+    }
+
     /// 目标语义：series 缓存按估算字节计上界，超预算按 touch 序淘汰最旧，
     /// 且不 panic；被淘汰的 root 盘上还在 → 再读能重建出原数据。
     #[test]
@@ -1847,8 +1930,8 @@ mod catalog_entry_cache_tests {
         let lane_path = temp_dir.path().join("numeric");
         let registry = SeriesRegistry::new();
 
-        // 三个段，每段一个独立 series → series.bin 各自非空。
-        let roots = (1..=3u64)
+        // 四个段，每段一个独立 series → series.bin 各自非空。
+        let roots = (1..=4u64)
             .map(|segment_id| {
                 let labels = vec![Label::new("host", format!("budget-{segment_id}"))];
                 let series_id =
@@ -1863,8 +1946,22 @@ mod catalog_entry_cache_tests {
             })
             .collect::<Vec<_>>();
 
-        // 预算给 1 字节：任何真实 series 元数据都超限 → 必须触发淘汰。
-        let cache = CatalogEntryCache::with_capacity(0, 1);
+        // 先用无界 probe 量出每个条目的估算字节，再给一个「可满足但会触发
+        // 淘汰」的预算：约等于后三个条目之和。四条目插入后超过预算，
+        // 淘汰到 3/4 水位应至少保留两个条目，而不是塌缩到 1 条。
+        let probe = CatalogEntryCache::with_capacity(0, usize::MAX);
+        let probe_loaded = roots
+            .iter()
+            .map(|root| probe.get_or_load_series(root).unwrap())
+            .collect::<Vec<_>>();
+        let sizes = probe_loaded
+            .iter()
+            .map(|series| estimated_series_bytes(series.as_slice()))
+            .collect::<Vec<_>>();
+        let budget = sizes[1..]
+            .iter()
+            .fold(0usize, |total, size| total.saturating_add(*size));
+        let cache = CatalogEntryCache::with_capacity(0, budget);
         let loaded = roots
             .iter()
             .map(|root| cache.get_or_load_series(root).unwrap())
@@ -1877,12 +1974,50 @@ mod catalog_entry_cache_tests {
             cache.series_len()
         );
         assert!(
+            cache.series_len() > 1,
+            "series cache must not collapse to a single entry under a reachable budget"
+        );
+        assert!(
             !cache.series_contains(&roots[0]),
             "oldest root must be evicted first when over budget"
         );
 
         let reloaded = cache.get_or_load_series(&roots[0]).unwrap();
-        assert_series_lists_equal(&reloaded, &loaded[0]);
+        assert_series_lists_equal(reloaded.as_slice(), loaded[0].as_slice());
+    }
+
+    /// C-14（edge-hardening 复核）：单条目自身超过字节预算时，不能为了留下
+    /// 这个巨条目而清空所有更小的条目；超预算时应优先淘汰巨条目，再按 LRU
+    /// 淘汰小条目。只剩最后一条时仍保留（允许单巨条目越界）。
+    #[test]
+    fn catalog_lru_evicts_oversized_entry_before_small_entries() {
+        let oversized = PathBuf::from("/seg/oversized");
+        let small = [
+            PathBuf::from("/seg/small-a"),
+            PathBuf::from("/seg/small-b"),
+            PathBuf::from("/seg/small-c"),
+        ];
+        let map = CatalogLruMap::<u64>::new(true, 0, 100);
+
+        map.insert(oversized.clone(), 1, 200);
+        // 第一次插入小条目后总用量 210 > 100：巨条目先出局，小条目留下。
+        map.insert(small[0].clone(), 2, 10);
+        map.insert(small[1].clone(), 3, 10);
+        map.insert(small[2].clone(), 4, 10);
+
+        let slots = map.slots.lock();
+        assert_eq!(slots.len(), 3, "small entries must survive");
+        assert!(
+            !slots.contains_key(&oversized),
+            "oversized entry must be evicted before small entries"
+        );
+        for root in &small {
+            assert!(
+                slots.contains_key(root),
+                "small entry {root:?} must survive"
+            );
+        }
+        assert_eq!(map.evictions_total.load(Ordering::Relaxed), 1);
     }
 
     /// 造 `capacity + 1` 个真实段并全部插入条数有界缓存（无字节预算），返回
@@ -1927,9 +2062,11 @@ mod catalog_entry_cache_tests {
                 .insert(PathBuf::from(format!("/seg/entries-{i}")), None, 0);
         }
         for i in 0..5u64 {
-            cache
-                .series
-                .insert(PathBuf::from(format!("/seg/series-{i}")), Vec::new(), 0);
+            cache.series.insert(
+                PathBuf::from(format!("/seg/series-{i}")),
+                Arc::new(Vec::new()),
+                0,
+            );
         }
         assert_eq!(cache.entries_len(), 2);
         assert_eq!(cache.series_len(), 5);
@@ -1949,7 +2086,9 @@ mod catalog_entry_cache_tests {
     /// 淘汰计数保持双 map合计（运维关心总淘汰量，且与「容量越界」语义无关）。
     #[test]
     fn catalog_cache_observability_evictions_count_both_maps() {
-        let cache = CatalogEntryCache::with_capacity(2, 1);
+        // series 预算 16、每条 8 字节：可满足但会触发淘汰（不能用「每条都
+        // 超过预算」的配置——C-14 修复后那种配置按设计不再淘汰）。
+        let cache = CatalogEntryCache::with_capacity(2, 16);
         // entries：条数容量 2，插 3 条 → 淘汰 1 条。
         for i in 0..3u64 {
             cache
@@ -1958,9 +2097,11 @@ mod catalog_entry_cache_tests {
         }
         // series：字节预算 1，每条 8 字节 → 每次插入都超预算并淘汰。
         for i in 0..3u64 {
-            cache
-                .series
-                .insert(PathBuf::from(format!("/seg/series-{i}")), Vec::new(), 8);
+            cache.series.insert(
+                PathBuf::from(format!("/seg/series-{i}")),
+                Arc::new(Vec::new()),
+                8,
+            );
         }
 
         let entries_evictions = cache.entries.evictions_total.load(Ordering::Relaxed);

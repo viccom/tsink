@@ -30,19 +30,32 @@ impl<'a> LifecycleShutdownContext<'a> {
 
     fn compact_until_settled(self, max_passes: usize) -> Result<usize> {
         let _compaction_guard = self.compaction_gate();
+        let pass_limit = max_passes.max(1);
         let mut passes = 0usize;
-        for _ in 0..max_passes.max(1) {
+        let mut settled = false;
+        for _ in 0..pass_limit {
             let changes = ChunkStorage::compact_compactors_for_close_with_changes(
                 self.numeric_compactor,
                 self.blob_compactor,
                 Some(self.observability),
             )?;
             if changes.is_empty() {
+                settled = true;
                 break;
             }
             self.pending_persisted_segment_diff.lock().merge(changes);
             self.persisted_index_dirty.store(true, Ordering::SeqCst);
             passes = passes.saturating_add(1);
+        }
+        // C-17（edge-hardening 复核）：达到拍数上限但仍有压实产出时，不能
+        // 静默当作“已收敛”。这里只告警并保留残余工作给下一次启动/后台拍，
+        // 不延长关闭时间（关闭路径的时长仍受上限约束）。
+        if !settled && passes >= pass_limit {
+            tracing::warn!(
+                passes,
+                pass_limit,
+                "close compaction hit its pass limit; remaining compaction backlog will be resumed on next open/background tick"
+            );
         }
         Ok(passes)
     }
