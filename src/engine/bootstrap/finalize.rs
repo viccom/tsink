@@ -53,6 +53,8 @@ impl StartupFinalizePhase {
         background_fail_fast: bool,
     ) -> Result<()> {
         let actions = finalize_state.actions(background_threads_enabled, background_fail_fast);
+        // C-17：上次 close 若因压实拍数上限未收敛，先告警并消费标记。
+        storage.report_close_compaction_unsettled();
         // W3-T4：启动期 delta 重放/回退统计并入实例观测（先播种再执行
         // registry 持久化，保证首个观测快照已包含启动期数字）。
         storage.seed_catalog_delta_startup_stats(finalize_state.catalog_delta_stats);

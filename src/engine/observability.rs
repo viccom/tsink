@@ -222,6 +222,7 @@ impl From<&FlushObservabilityCounters> for FlushObservabilitySnapshot {
             catalog_cache_evictions_total: 0,
             catalog_cache_entries: 0,
             catalog_cache_series_slots: 0,
+            catalog_cache_series_bytes: 0,
             // W3-T4 catalog 增量持久化：运行期三项随计数器读取；启动重放三项
             // 由 StartupFinalizePhase 播种进计数器后照常读取。
             catalog_delta_appended_total: counters
@@ -268,6 +269,12 @@ impl From<&CompactionObservabilityCounters> for CompactionObservabilitySnapshot 
             passthrough_points_total: counters.passthrough_points_total.load(Ordering::Relaxed),
             duration_nanos_total: counters.duration_nanos_total.load(Ordering::Relaxed),
             l2_to_l2_runs_total: counters.l2_to_l2_runs_total.load(Ordering::Relaxed),
+            close_pass_limit_hits_total: counters
+                .close_pass_limit_hits_total
+                .load(Ordering::Relaxed),
+            // Filled from the compactors in `observability_snapshot_impl`
+            // (the counter lives on each compactor, like the catalog caches).
+            l2_survey_skipped_corrupt_total: 0,
         }
     }
 }
@@ -421,13 +428,34 @@ impl ChunkStorage {
                     catalog_cache_evictions_total,
                     catalog_cache_entries,
                     catalog_cache_series_slots,
+                    catalog_cache_series_bytes,
                 ) = self.persisted.catalog_validate_cache.observability_totals();
                 flush.catalog_cache_evictions_total = catalog_cache_evictions_total;
                 flush.catalog_cache_entries = catalog_cache_entries;
                 flush.catalog_cache_series_slots = catalog_cache_series_slots;
+                flush.catalog_cache_series_bytes = catalog_cache_series_bytes;
                 flush
             },
-            compaction: CompactionObservabilitySnapshot::from(&self.observability.compaction),
+            compaction: {
+                let mut compaction =
+                    CompactionObservabilitySnapshot::from(&self.observability.compaction);
+                // R-7：L2 容错计数在 compactor 内部（与 catalog 缓存计数同型），
+                // 两份 compactor（numeric/blob）各自累计后汇总。
+                compaction.l2_survey_skipped_corrupt_total = self
+                    .persisted
+                    .numeric_compactor
+                    .as_ref()
+                    .map(|compactor| compactor.l2_survey_skipped_corrupt_total())
+                    .unwrap_or(0)
+                    .saturating_add(
+                        self.persisted
+                            .blob_compactor
+                            .as_ref()
+                            .map(|compactor| compactor.l2_survey_skipped_corrupt_total())
+                            .unwrap_or(0),
+                    );
+                compaction
+            },
             query: QueryObservabilitySnapshot::from(&self.observability.query),
             rollups: self.rollup_observability_snapshot(),
             remote: RemoteStorageObservabilitySnapshot {

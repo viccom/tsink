@@ -49,6 +49,8 @@ struct SoakSample {
     cache_entries: u64,
     /// series map 常驻槽位（字节预算约束、条数无上限；仅观测，不参与判据）。
     cache_series_slots: u64,
+    /// series map 已用估算字节（R-5 校准后的口径；必须 ≤ 预算）。
+    cache_series_bytes: u64,
     cache_evictions_total: u64,
     /// 累计持久化段数（flush 快照）：单调递增，是驱动 catalog 增长的
     /// 「历史段数」口径；快照字段恒可得，无需 -1 回退。
@@ -98,6 +100,7 @@ fn take_sample(storage: &dyn Storage, elapsed_s: u64) -> SoakSample {
         rss_kb: read_rss_kb(),
         cache_entries: snapshot.flush.catalog_cache_entries,
         cache_series_slots: snapshot.flush.catalog_cache_series_slots,
+        cache_series_bytes: snapshot.flush.catalog_cache_series_bytes,
         cache_evictions_total: snapshot.flush.catalog_cache_evictions_total,
         segment_count: snapshot.flush.persisted_segments_total,
     }
@@ -111,11 +114,12 @@ fn record_sample(
 ) {
     let sample = take_sample(storage, elapsed_s);
     println!(
-        "[soak] elapsed={}s rss_kb={} entries={} series_slots={} evictions={} segments={}",
+        "[soak] elapsed={}s rss_kb={} entries={} series_slots={} series_bytes={} evictions={} segments={}",
         sample.elapsed_s,
         sample.rss_kb,
         sample.cache_entries,
         sample.cache_series_slots,
+        sample.cache_series_bytes,
         sample.cache_evictions_total,
         sample.segment_count,
     );
@@ -182,7 +186,7 @@ fn catalog_cache_soak_long_run() {
     let mut csv = std::fs::File::create(&csv_path).expect("create soak csv file");
     writeln!(
         csv,
-        "elapsed_s,rss_kb,catalog_cache_entries,catalog_cache_series_slots,catalog_cache_evictions_total,segment_count"
+        "elapsed_s,rss_kb,catalog_cache_entries,catalog_cache_series_slots,catalog_cache_series_bytes,catalog_cache_evictions_total,segment_count"
     )
     .expect("write soak csv header");
 
@@ -257,6 +261,19 @@ fn catalog_cache_soak_long_run() {
     if max_entries > capacity {
         failures.push(format!(
             "catalog_cache_entries {max_entries} exceeded capacity bound {capacity}"
+        ));
+    }
+    // R-5：series 字节预算按校准后的估算口径必须始终成立（单条巨条目允许
+    // 越界是 C-14 的例外；soak 数据远小于 32 MiB，不会触发）。
+    let max_series_bytes = samples
+        .iter()
+        .map(|s| s.cache_series_bytes)
+        .max()
+        .unwrap_or_default();
+    let series_budget = crate::storage::DEFAULT_CATALOG_SERIES_CACHE_BYTES as u64;
+    if max_series_bytes > series_budget {
+        failures.push(format!(
+            "catalog_cache_series_bytes {max_series_bytes} exceeded budget {series_budget}"
         ));
     }
 

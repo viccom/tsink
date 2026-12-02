@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -139,22 +141,39 @@ pub(super) struct CatalogDeltaValidationReport {
 /// 不参与内存记账。
 fn estimated_series_bytes(series: &[crate::engine::segment::PersistedSeries]) -> usize {
     const SERIES_FIXED: usize = std::mem::size_of::<crate::engine::segment::PersistedSeries>();
-    const VEC_HEADER: usize = std::mem::size_of::<Vec<Label>>();
     const LABEL_FIXED: usize = std::mem::size_of::<Label>();
+    // R-5（edge-hardening 复核）：旧估算只数载荷字节，没算 malloc 头/对齐、
+    // HashMap 节点、PathBuf key 与 Arc 头，实际足迹可到预算 ~2x。这里按
+    // 「每次分配 + 头 + 对齐」计，并给每个缓存条目加固定槽位开销。
+    const ALLOC_OVERHEAD: usize = 16;
+    const ALLOC_ALIGNMENT: usize = 8;
+    const CACHE_ENTRY_OVERHEAD: usize = 128;
+
+    fn allocation_footprint(payload_bytes: usize) -> usize {
+        payload_bytes
+            .saturating_add(ALLOC_OVERHEAD)
+            .saturating_add(ALLOC_ALIGNMENT - 1)
+            & !(ALLOC_ALIGNMENT - 1)
+    }
 
     series
         .iter()
         .map(|series| {
+            // `SERIES_FIXED` 已包含 metric String 与 labels Vec 的头。
             SERIES_FIXED
-                + VEC_HEADER
-                + series.metric.len()
+                + allocation_footprint(series.metric.len())
+                + allocation_footprint(series.labels.len().saturating_mul(LABEL_FIXED))
                 + series
                     .labels
                     .iter()
-                    .map(|label| LABEL_FIXED + label.name.len() + label.value.len())
+                    .map(|label| {
+                        allocation_footprint(label.name.len())
+                            + allocation_footprint(label.value.len())
+                    })
                     .sum::<usize>()
         })
-        .sum()
+        .sum::<usize>()
+        .saturating_add(CACHE_ENTRY_OVERHEAD)
 }
 
 /// 单 map 有界缓存原语：全局 touch 序（命中刷新）+ 超限批量淘汰至 3/4 水位。
@@ -340,13 +359,90 @@ impl<V: Clone> CatalogLruMap<V> {
 /// 旋钮（0 = 不缓存），entries 按条数、series 按估算字节独立淘汰；removed_roots
 /// 实际应用到持久化索引后必须 `invalidate`（删除打破「段不可变 → 永久有效」
 /// 前提，不失效会让陈旧指纹与已删段的 series 元数据一直存活到重启）。
+/// 单个段的 series 元数据 + 指纹增量构件（R-6）。
+///
+/// `series` 保留原始顺序供调用方按需读取；`order` 是按 `series_id` 排序的
+/// 索引；`encoded`/`offsets` 是每条的**规范编码字节**（与 `fingerprint_series`
+/// 的哈希输入逐字节一致）。段不可变 → 这些构件一次构建后永久有效。
+/// 指纹计算只需按 id 归并各段的 `ordered_series_id` 并直接喂 `encoded` 切片，
+/// 不再每笔 delta 重建 BTreeMap、重编码 metric/labels 字符串。
+pub(super) struct CachedSeriesSegment {
+    series: Vec<crate::engine::segment::PersistedSeries>,
+    order: Vec<usize>,
+    encoded: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+impl CachedSeriesSegment {
+    pub(super) fn new(series: Vec<crate::engine::segment::PersistedSeries>) -> Self {
+        let mut order = (0..series.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|index| series[*index].series_id);
+        let mut encoded = Vec::new();
+        let mut offsets = Vec::with_capacity(order.len().saturating_add(1));
+        offsets.push(0usize);
+        for index in &order {
+            encode_series_into(&mut encoded, &series[*index]);
+            offsets.push(encoded.len());
+        }
+        Self {
+            series,
+            order,
+            encoded,
+            offsets,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        estimated_series_bytes(&self.series)
+            .saturating_add(self.encoded.len())
+            .saturating_add(
+                self.order
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.offsets
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    fn current_id(&self, position: usize) -> Option<SeriesId> {
+        self.order
+            .get(position)
+            .map(|index| self.series[*index].series_id)
+    }
+
+    fn series_at(&self, position: usize) -> &crate::engine::segment::PersistedSeries {
+        &self.series[self.order[position]]
+    }
+
+    fn encoded_at(&self, position: usize) -> &[u8] {
+        &self.encoded[self.offsets[position]..self.offsets[position + 1]]
+    }
+}
+
+impl Deref for CachedSeriesSegment {
+    type Target = [crate::engine::segment::PersistedSeries];
+
+    fn deref(&self) -> &Self::Target {
+        self.series.as_slice()
+    }
+}
+
+impl From<Vec<crate::engine::segment::PersistedSeries>> for CachedSeriesSegment {
+    fn from(series: Vec<crate::engine::segment::PersistedSeries>) -> Self {
+        Self::new(series)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CatalogEntryCache {
     entries: CatalogLruMap<Option<PersistedRegistryCatalogEntry>>,
     /// `Arc` 共享：命中时只做一次引用计数递增，避免在全局 `slots` 锁内
     /// 深拷贝整段 `series.bin` 元数据（X-6）。段不可变，缓存值一旦构建
     /// 就不再修改，`Arc` 共享是安全的。
-    series: CatalogLruMap<Arc<Vec<crate::engine::segment::PersistedSeries>>>,
+    series: CatalogLruMap<Arc<CachedSeriesSegment>>,
 }
 
 /// entries 槽位的估算字节（该 map 无字节预算，仅 used_bytes 观测口径）：
@@ -395,12 +491,13 @@ impl CatalogEntryCache {
     /// entries 受条数容量约束（`with_catalog_entry_cache_capacity`），series 受
     /// 字节预算约束、条数无上限——合计值套 entries-only 容量判据会报假的
     /// 「缓存越界」（W2-T2 soak 判据曾因此绿得偶然）。
-    pub(super) fn observability_totals(&self) -> (u64, u64, u64) {
+    pub(super) fn observability_totals(&self) -> (u64, u64, u64, u64) {
         (
             self.entries.evictions_total.load(Ordering::Relaxed)
                 + self.series.evictions_total.load(Ordering::Relaxed),
             self.entries.resident.load(Ordering::Relaxed),
             self.series.resident.load(Ordering::Relaxed),
+            self.series.used_bytes.load(Ordering::Relaxed),
         )
     }
 
@@ -425,6 +522,15 @@ impl CatalogEntryCache {
         self.series.slots.lock().contains_key(root)
     }
 
+    #[cfg(test)]
+    fn series_approx_bytes(&self, root: &Path) -> Option<u64> {
+        self.series
+            .slots
+            .lock()
+            .get(root)
+            .map(|slot| slot.approx_bytes)
+    }
+
     fn get_or_build(
         &self,
         source: &PersistedRegistryCatalogSource,
@@ -444,10 +550,7 @@ impl CatalogEntryCache {
     /// 段 series 元数据（series.bin）按 root 缓存——同 entry 语义：段不可变
     /// 永久有效；NotFound 缓存为空 Vec（compaction 删除持久；N1 瞬态窗口
     /// 下轮 sources 更新自愈）。
-    fn get_or_load_series(
-        &self,
-        root: &Path,
-    ) -> Result<Arc<Vec<crate::engine::segment::PersistedSeries>>> {
+    fn get_or_load_series(&self, root: &Path) -> Result<Arc<CachedSeriesSegment>> {
         if let Some(cached) = self.series.get(root) {
             return Ok(cached);
         }
@@ -471,8 +574,8 @@ impl CatalogEntryCache {
             }
             Err(err) => return Err(err),
         };
-        let approx_bytes = saturating_u64_from_usize(estimated_series_bytes(&loaded));
-        let loaded = Arc::new(loaded);
+        let loaded = Arc::new(CachedSeriesSegment::new(loaded));
+        let approx_bytes = saturating_u64_from_usize(loaded.estimated_bytes());
         self.series
             .insert(root.to_path_buf(), Arc::clone(&loaded), approx_bytes);
         Ok(loaded)
@@ -1523,49 +1626,101 @@ fn build_series_fingerprint_from_sources(
     sources: &[PersistedRegistryCatalogSource],
     entry_cache: &CatalogEntryCache,
 ) -> Result<PersistedRegistrySeriesFingerprint> {
-    // 先把所有段的 series 元数据以 `Arc` 取到手，再在锁外做冲突检测与
-    // 指纹计算。缓存命中只克隆 `Arc`，不会在 `CatalogLruMap` 的全局锁内
-    // 深拷贝 `Vec<PersistedSeries>`（X-6）。
+    // R-6：按段缓存「排序索引 + 规范编码字节」，指纹只做按 series_id 的
+    // k 路归并。既有的最终哈希输入（id + len-prefixed metric + labels）
+    // 逐字节不变，因此不触及 catalog 格式/启动校验；改变的是每笔 delta
+    // 不再重建 BTreeMap、不再重复编码字符串。真正 O(1) 的增量哈希需要
+    // 可交换哈希并带格式版本，属于后续设计项（见硬化计划 P1-3 边界）。
     let mut loaded_segments = Vec::with_capacity(sources.len());
     for source in sources {
         loaded_segments.push(entry_cache.get_or_load_series(&source.root)?);
     }
 
-    let mut series_by_id = BTreeMap::<SeriesId, &crate::engine::segment::PersistedSeries>::new();
-    let mut series_id_by_key = BTreeMap::<(String, Vec<Label>), SeriesId>::new();
-
-    // N9c：series 元数据按 root 缓存（段不可变）——validate 不命中期间
-    // 每拍 persist 的全量 series.bin 重读是 flush 线程残余负载根因。
-    for segment_series in &loaded_segments {
-        for series in segment_series.iter() {
-            match series_by_id.get(&series.series_id) {
-                Some(existing)
-                    if existing.metric == series.metric && existing.labels == series.labels => {}
-                Some(_) => {
-                    return Err(TsinkError::DataCorruption(format!(
-                        "series id {} conflicts across persisted segment metadata",
-                        series.series_id
-                    )));
-                }
-                None => {
-                    let key = (series.metric.clone(), series.labels.clone());
-                    if let Some(existing_id) = series_id_by_key.get(&key) {
-                        if *existing_id != series.series_id {
-                            return Err(TsinkError::DataCorruption(format!(
-                                "series key already bound to id {}, persisted segment metadata tried to bind {}",
-                                existing_id, series.series_id
-                            )));
-                        }
-                    } else {
-                        series_id_by_key.insert(key, series.series_id);
-                    }
-                    series_by_id.insert(series.series_id, series);
-                }
-            }
+    // k 路归并：每段已按 series_id 排好序，堆里放当前游标。
+    let mut heap = BinaryHeap::<Reverse<(SeriesId, usize, usize)>>::new();
+    for (segment_index, segment) in loaded_segments.iter().enumerate() {
+        if let Some(series_id) = segment.current_id(0) {
+            heap.push(Reverse((series_id, segment_index, 0)));
         }
     }
 
-    Ok(fingerprint_series(series_by_id.values().copied()))
+    let mut series_id_by_key = HashMap::<(&str, &[Label]), SeriesId>::new();
+    let mut hasher = Xxh64::new(0);
+    let mut count = 0usize;
+    let mut current: Option<(SeriesId, &crate::engine::segment::PersistedSeries, &[u8])> = None;
+
+    fn flush_current<'a>(
+        current: (
+            SeriesId,
+            &'a crate::engine::segment::PersistedSeries,
+            &'a [u8],
+        ),
+        series_id_by_key: &mut HashMap<(&'a str, &'a [Label]), SeriesId>,
+        hasher: &mut Xxh64,
+        count: &mut usize,
+    ) -> Result<()> {
+        let (series_id, series, encoded) = current;
+        let key = (series.metric.as_str(), series.labels.as_slice());
+        if let Some(existing_id) = series_id_by_key.get(&key) {
+            if *existing_id != series_id {
+                return Err(TsinkError::DataCorruption(format!(
+                    "series key already bound to id {}, persisted segment metadata tried to bind {}",
+                    existing_id, series_id
+                )));
+            }
+        } else {
+            series_id_by_key.insert(key, series_id);
+        }
+        *count = count.saturating_add(1);
+        hasher.update(encoded);
+        Ok(())
+    }
+
+    while let Some(Reverse((series_id, segment_index, position))) = heap.pop() {
+        let segment = &loaded_segments[segment_index];
+        let series = segment.series_at(position);
+        let encoded = segment.encoded_at(position);
+
+        match current {
+            Some((current_id, current_series, current_encoded)) => {
+                if current_id == series_id {
+                    // 同一 series 跨段出现：元数据必须逐字段一致（旧实现
+                    // 同样在 BTreeMap 插入时做这项冲突检测）。
+                    if current_series.metric != series.metric
+                        || current_series.labels != series.labels
+                    {
+                        return Err(TsinkError::DataCorruption(format!(
+                            "series id {} conflicts across persisted segment metadata",
+                            series_id
+                        )));
+                    }
+                } else {
+                    flush_current(
+                        (current_id, current_series, current_encoded),
+                        &mut series_id_by_key,
+                        &mut hasher,
+                        &mut count,
+                    )?;
+                    current = Some((series_id, series, encoded));
+                }
+            }
+            None => current = Some((series_id, series, encoded)),
+        }
+
+        let next_position = position.saturating_add(1);
+        if let Some(next_id) = segment.current_id(next_position) {
+            heap.push(Reverse((next_id, segment_index, next_position)));
+        }
+    }
+
+    if let Some(current) = current {
+        flush_current(current, &mut series_id_by_key, &mut hasher, &mut count)?;
+    }
+
+    Ok(PersistedRegistrySeriesFingerprint {
+        series_count: count,
+        series_hash64: hasher.digest(),
+    })
 }
 
 fn indexed_segment_series_ids(indexed_segments: &[IndexedSegment]) -> Vec<SeriesId> {
@@ -1605,15 +1760,12 @@ fn fingerprint_series<'a>(
 ) -> PersistedRegistrySeriesFingerprint {
     let mut count = 0usize;
     let mut hasher = Xxh64::new(0);
+    let mut encoded = Vec::new();
     for series in series {
         count = count.saturating_add(1);
-        hasher.update(&series.series_id.to_le_bytes());
-        update_len_prefixed_bytes(&mut hasher, series.metric.as_bytes());
-        hasher.update(&(series.labels.len() as u64).to_le_bytes());
-        for label in &series.labels {
-            update_len_prefixed_bytes(&mut hasher, label.name.as_bytes());
-            update_len_prefixed_bytes(&mut hasher, label.value.as_bytes());
-        }
+        encoded.clear();
+        encode_series_into(&mut encoded, series);
+        hasher.update(&encoded);
     }
     PersistedRegistrySeriesFingerprint {
         series_count: count,
@@ -1621,9 +1773,20 @@ fn fingerprint_series<'a>(
     }
 }
 
-fn update_len_prefixed_bytes(hasher: &mut Xxh64, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+/// 指纹的规范字节编码（顺序即 `fingerprint_series` 的哈希输入）。
+fn encode_series_into(out: &mut Vec<u8>, series: &crate::engine::segment::PersistedSeries) {
+    out.extend_from_slice(&series.series_id.to_le_bytes());
+    push_len_prefixed(out, series.metric.as_bytes());
+    out.extend_from_slice(&(series.labels.len() as u64).to_le_bytes());
+    for label in &series.labels {
+        push_len_prefixed(out, label.name.as_bytes());
+        push_len_prefixed(out, label.value.as_bytes());
+    }
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// W2-T1（edge-hardening）：CatalogEntryCache 淘汰与失效语义测试（红）。
@@ -1950,13 +2113,16 @@ mod catalog_entry_cache_tests {
         // 淘汰」的预算：约等于后三个条目之和。四条目插入后超过预算，
         // 淘汰到 3/4 水位应至少保留两个条目，而不是塌缩到 1 条。
         let probe = CatalogEntryCache::with_capacity(0, usize::MAX);
-        let probe_loaded = roots
+        for root in &roots {
+            probe.get_or_load_series(root).unwrap();
+        }
+        let sizes = roots
             .iter()
-            .map(|root| probe.get_or_load_series(root).unwrap())
-            .collect::<Vec<_>>();
-        let sizes = probe_loaded
-            .iter()
-            .map(|series| estimated_series_bytes(series.as_slice()))
+            .map(|root| {
+                probe
+                    .series_approx_bytes(root)
+                    .expect("probe entry must be resident") as usize
+            })
             .collect::<Vec<_>>();
         let budget = sizes[1..]
             .iter()
@@ -1983,7 +2149,7 @@ mod catalog_entry_cache_tests {
         );
 
         let reloaded = cache.get_or_load_series(&roots[0]).unwrap();
-        assert_series_lists_equal(reloaded.as_slice(), loaded[0].as_slice());
+        assert_series_lists_equal(&reloaded[..], &loaded[0][..]);
     }
 
     /// C-14（edge-hardening 复核）：单条目自身超过字节预算时，不能为了留下
@@ -2018,6 +2184,73 @@ mod catalog_entry_cache_tests {
             );
         }
         assert_eq!(map.evictions_total.load(Ordering::Relaxed), 1);
+    }
+
+    /// R-6：指纹的按段归并结果必须与旧的全量 BTreeMap 语义逐字节一致。
+    /// 段内 series 故意乱序、跨段故意重叠，覆盖排序与去重两条路径。
+    #[test]
+    fn fingerprint_merge_matches_reference_ordering_and_dedup() {
+        let temp_dir = TempDir::new().unwrap();
+        let lane_path = temp_dir.path().join("numeric");
+        let registry = SeriesRegistry::new();
+
+        let s1 = resolve_one_series("metric.a", &[Label::new("host", "h1")], &registry);
+        let s2 = resolve_one_series("metric.b", &[Label::new("host", "h2")], &registry);
+        let s3 = resolve_one_series("metric.c", &[], &registry);
+
+        // 段 1：s3, s1；段 2：s1(重复), s2；段 3：s2, s3 —— 覆盖乱序与跨段重叠。
+        let r1 = write_numeric_segment(&lane_path, &registry, s3, 1, &[(1, 1.0)]);
+        let r1b = write_numeric_segment(&lane_path, &registry, s1, 2, &[(2, 2.0)]);
+        let r2 = write_numeric_segment(&lane_path, &registry, s1, 3, &[(3, 3.0)]);
+        let r2b = write_numeric_segment(&lane_path, &registry, s2, 4, &[(4, 4.0)]);
+        let r3 = write_numeric_segment(&lane_path, &registry, s2, 5, &[(5, 5.0)]);
+        let r3b = write_numeric_segment(&lane_path, &registry, s3, 6, &[(6, 6.0)]);
+
+        let cache = CatalogEntryCache::with_capacity(0, 0);
+        let sources = [r1, r1b, r2, r2b, r3, r3b]
+            .into_iter()
+            .map(numeric_source)
+            .collect::<Vec<_>>();
+        let merged = build_series_fingerprint_from_sources(&sources, &cache).unwrap();
+
+        // 参考实现：按 series_id 去重排序后走原 fingerprint_series。
+        let mut by_id = BTreeMap::new();
+        for source in &sources {
+            for series in cache.get_or_load_series(&source.root).unwrap().iter() {
+                by_id.insert(series.series_id, series.clone());
+            }
+        }
+        let reference = fingerprint_series(by_id.values());
+        assert_eq!(merged, reference);
+        assert_eq!(merged.series_count, 3);
+    }
+
+    /// R-5：估算必须把分配器头/对齐与缓存条目固定开销算进去；旧口径只数
+    /// 载荷字节，实际足迹可到预算约 2x。
+    #[test]
+    fn estimated_series_bytes_includes_allocator_and_entry_overhead() {
+        let series = PersistedSeries {
+            series_id: 7,
+            metric: "very_long_metric_name".to_string(),
+            labels: vec![
+                Label::new("host", "some-host-name"),
+                Label::new("region", "cn-north-1"),
+            ],
+            value_family: Some(SeriesValueFamily::F64),
+        };
+        let raw_payload = std::mem::size_of::<PersistedSeries>()
+            + series.metric.len()
+            + series.labels.len() * std::mem::size_of::<Label>()
+            + series
+                .labels
+                .iter()
+                .map(|label| label.name.len() + label.value.len())
+                .sum::<usize>();
+        let estimated = estimated_series_bytes(std::slice::from_ref(&series));
+        assert!(
+            estimated > raw_payload,
+            "estimate {estimated} must include allocator/entry overhead above raw payload {raw_payload}"
+        );
     }
 
     /// 造 `capacity + 1` 个真实段并全部插入条数有界缓存（无字节预算），返回
@@ -2064,14 +2297,15 @@ mod catalog_entry_cache_tests {
         for i in 0..5u64 {
             cache.series.insert(
                 PathBuf::from(format!("/seg/series-{i}")),
-                Arc::new(Vec::new()),
+                Arc::new(CachedSeriesSegment::new(Vec::new())),
                 0,
             );
         }
         assert_eq!(cache.entries_len(), 2);
         assert_eq!(cache.series_len(), 5);
 
-        let (evictions, entries_resident, series_resident) = cache.observability_totals();
+        let (evictions, entries_resident, series_resident, _series_bytes) =
+            cache.observability_totals();
         assert_eq!(evictions, 0);
         assert_eq!(
             entries_resident, 2,
@@ -2099,7 +2333,7 @@ mod catalog_entry_cache_tests {
         for i in 0..3u64 {
             cache.series.insert(
                 PathBuf::from(format!("/seg/series-{i}")),
-                Arc::new(Vec::new()),
+                Arc::new(CachedSeriesSegment::new(Vec::new())),
                 8,
             );
         }
@@ -2111,7 +2345,8 @@ mod catalog_entry_cache_tests {
             "both maps must have evicted (entries={entries_evictions}, series={series_evictions})"
         );
 
-        let (evictions, _entries_resident, _series_resident) = cache.observability_totals();
+        let (evictions, _entries_resident, _series_resident, _series_bytes) =
+            cache.observability_totals();
         assert_eq!(
             evictions,
             entries_evictions + series_evictions,

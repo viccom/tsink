@@ -505,6 +505,11 @@ pub struct FlushObservabilitySnapshot {
     /// 的字节预算约束，**条数无上限**——不可套 entries 的条数容量判据。
     #[serde(default)]
     pub catalog_cache_series_slots: u64,
+    /// catalog series 元数据缓存（series map）已用估算字节（R-5 口径：
+    /// 含分配器头/对齐、HashMap 槽与 PathBuf key 的固定开销）。用于 soak
+    /// 断言与预算调优；仍不包含进程级 allocator 碎片。
+    #[serde(default)]
+    pub catalog_cache_series_bytes: u64,
     /// W3-T4 catalog 增量持久化：delta 追加笔数 / 累计 delta 字节 / 全量
     /// checkpoint 写入次数（冷路径重写与合并/强制锚点合计）。
     #[serde(default)]
@@ -555,6 +560,16 @@ pub struct CompactionObservabilitySnapshot {
     /// terminal-level segment surplus across background ticks).
     #[serde(default)]
     pub l2_to_l2_runs_total: u64,
+    /// C-17: close drains that hit the compaction pass limit without settling.
+    /// Non-zero means backlog deliberately carried into the next open/background
+    /// tick; it is not data loss.
+    #[serde(default)]
+    pub close_pass_limit_hits_total: u64,
+    /// R-7: L2 convergence surveys that skipped a segment because its manifest
+    /// was corrupt or its stored level disagreed with the directory. L0/L1
+    /// surveys still fail fast.
+    #[serde(default)]
+    pub l2_survey_skipped_corrupt_total: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

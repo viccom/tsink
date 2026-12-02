@@ -161,6 +161,8 @@ The flush pipeline moves active (in-memory) chunks into persisted segments and m
 | `tsink_compaction_source_points_total` | counter | Source points considered |
 | `tsink_compaction_output_points_total` | counter | Output points emitted |
 | `tsink_compaction_duration_nanoseconds_total` | counter | Compaction runtime |
+| `tsink_compaction_close_pass_limit_hits_total` | counter | Close drains that hit the compaction pass limit without settling (backlog carried to next open) |
+| `tsink_compaction_l2_survey_skipped_corrupt_total` | counter | L2 convergence survey segments skipped because the manifest was unreadable/corrupt or the level mismatched |
 
 ### Query
 

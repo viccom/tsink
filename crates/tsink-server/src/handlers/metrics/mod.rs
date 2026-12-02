@@ -319,6 +319,12 @@ pub(super) fn render_metrics(
          # HELP tsink_compaction_duration_nanoseconds_total Compaction runtime\n\
          # TYPE tsink_compaction_duration_nanoseconds_total counter\n\
          tsink_compaction_duration_nanoseconds_total {compaction_duration_nanos_total}\n\
+         # HELP tsink_compaction_close_pass_limit_hits_total Close drains that hit the compaction pass limit without settling\n\
+         # TYPE tsink_compaction_close_pass_limit_hits_total counter\n\
+         tsink_compaction_close_pass_limit_hits_total {compaction_close_pass_limit_hits_total}\n\
+         # HELP tsink_compaction_l2_survey_skipped_corrupt_total L2 survey segments skipped due to corrupt manifest or level mismatch\n\
+         # TYPE tsink_compaction_l2_survey_skipped_corrupt_total counter\n\
+         tsink_compaction_l2_survey_skipped_corrupt_total {compaction_l2_survey_skipped_corrupt_total}\n\
          # HELP tsink_query_select_calls_total Storage select calls\n\
          # TYPE tsink_query_select_calls_total counter\n\
          tsink_query_select_calls_total {query_select_calls_total}\n\
@@ -549,6 +555,9 @@ pub(super) fn render_metrics(
         compaction_source_points_total = obs.compaction.source_points_total,
         compaction_output_points_total = obs.compaction.output_points_total,
         compaction_duration_nanos_total = obs.compaction.duration_nanos_total,
+        compaction_close_pass_limit_hits_total = obs.compaction.close_pass_limit_hits_total,
+        compaction_l2_survey_skipped_corrupt_total =
+            obs.compaction.l2_survey_skipped_corrupt_total,
         query_select_calls_total = obs.query.select_calls_total,
         query_select_errors_total = obs.query.select_errors_total,
         query_select_duration_nanos_total = obs.query.select_duration_nanos_total,

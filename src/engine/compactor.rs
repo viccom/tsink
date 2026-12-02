@@ -171,6 +171,9 @@ pub struct Compactor {
     /// waiting for anything. `Some` = gated: a live engine wires the persisted
     /// index read here (see `construction/resources.rs`).
     replacement_output_visible: Option<ReplacementOutputVisibility>,
+    /// R-7：L2 收敛候选扫描跳过的损坏/层级不符段计数。L0/L1 仍 fail-fast。
+    /// `Arc` 让快照侧（`observability_snapshot_impl`）无需额外锁即可读取。
+    l2_survey_skipped_corrupt_total: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Compactor {
@@ -219,6 +222,7 @@ impl Compactor {
             segment_replacement_lock: None,
             retention_cutoff_provider: None,
             replacement_output_visible: None,
+            l2_survey_skipped_corrupt_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -240,6 +244,7 @@ impl Compactor {
             segment_replacement_lock: None,
             retention_cutoff_provider: None,
             replacement_output_visible: None,
+            l2_survey_skipped_corrupt_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -331,6 +336,12 @@ impl Compactor {
 
     pub fn compact_once_with_stats(&self) -> Result<CompactionRunStats> {
         Ok(self.compact_once_with_changes()?.stats)
+    }
+
+    /// R-7：累计被 L2 收敛扫描跳过的损坏/层级不符段数。
+    pub(in crate::engine) fn l2_survey_skipped_corrupt_total(&self) -> u64 {
+        self.l2_survey_skipped_corrupt_total
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

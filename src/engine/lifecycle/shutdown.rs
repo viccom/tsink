@@ -1,6 +1,41 @@
 use super::*;
 use parking_lot::{Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// C-17：close 压实未收敛的跨会话标记。close 跑到拍数上限仍有产出时写入，
+/// 下次 open 读取并告警后删除。它只是诊断信号，不参与恢复正确性。
+const CLOSE_COMPACTION_UNSETTLED_MARKER: &str = ".close-compaction-unsettled";
+
+fn close_compaction_marker_path(series_index_path: Option<&Path>) -> Option<PathBuf> {
+    series_index_path
+        .and_then(Path::parent)
+        .map(|base| base.join(CLOSE_COMPACTION_UNSETTLED_MARKER))
+}
+
+fn write_close_compaction_unsettled_marker(
+    path: &Path,
+    passes: usize,
+    pass_limit: usize,
+) -> std::io::Result<()> {
+    // Diagnostic marker only: a short single write is acceptable here. A
+    // partially written marker still signals "previous close did not settle";
+    // the reader treats unparsable content as such.
+    std::fs::write(path, format!("passes={passes}\npass_limit={pass_limit}\n"))
+}
+
+fn take_close_compaction_unsettled_marker(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => {
+            // Best-effort removal: a stale marker only repeats the warning on
+            // the next open, it never blocks startup.
+            let _ = std::fs::remove_file(path);
+            Ok(Some(body))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct LifecycleShutdownContext<'a> {
@@ -13,6 +48,7 @@ struct LifecycleShutdownContext<'a> {
     pending_persisted_segment_diff: &'a Mutex<PendingPersistedSegmentDiff>,
     persisted_index_dirty: &'a AtomicBool,
     observability: &'a StorageObservabilityCounters,
+    series_index_path: Option<&'a Path>,
 }
 
 impl<'a> LifecycleShutdownContext<'a> {
@@ -51,11 +87,22 @@ impl<'a> LifecycleShutdownContext<'a> {
         // 静默当作“已收敛”。这里只告警并保留残余工作给下一次启动/后台拍，
         // 不延长关闭时间（关闭路径的时长仍受上限约束）。
         if !settled && passes >= pass_limit {
+            self.observability.record_close_compaction_pass_limit_hit();
             tracing::warn!(
                 passes,
                 pass_limit,
                 "close compaction hit its pass limit; remaining compaction backlog will be resumed on next open/background tick"
             );
+            if let Some(path) = close_compaction_marker_path(self.series_index_path) {
+                if let Err(err) = write_close_compaction_unsettled_marker(&path, passes, pass_limit)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to persist close compaction unsettled marker"
+                    );
+                }
+            }
         }
         Ok(passes)
     }
@@ -96,6 +143,34 @@ impl ChunkStorage {
             pending_persisted_segment_diff: &self.persisted.pending_persisted_segment_diff,
             persisted_index_dirty: self.persisted.persisted_index_dirty.as_ref(),
             observability: self.observability.as_ref(),
+            series_index_path: self.persisted.series_index_path.as_deref(),
+        }
+    }
+
+    /// C-17：上次 close 是否因压实拍数上限未收敛。open/finalize 阶段调用一次：
+    /// 读取标记并告警，然后删除。仅诊断，不影响恢复流程。
+    pub(in crate::engine) fn report_close_compaction_unsettled(&self) {
+        let Some(path) = close_compaction_marker_path(self.persisted.series_index_path.as_deref())
+        else {
+            return;
+        };
+        match take_close_compaction_unsettled_marker(&path) {
+            Ok(Some(body)) => {
+                let detail = body.lines().take(4).collect::<Vec<_>>().join(", ");
+                tracing::warn!(
+                    marker = %path.display(),
+                    detail = %detail,
+                    "previous close compaction did not settle before shutdown; backlog is resumed on this open/background tick"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    marker = %path.display(),
+                    error = %err,
+                    "failed to read previous close compaction unsettled marker"
+                );
+            }
         }
     }
 
@@ -274,5 +349,38 @@ impl ChunkStorage {
         self.start_close_transition()?;
         let close_result = self.execute_close_pipeline();
         self.finish_close_transition(close_result)
+    }
+}
+
+#[cfg(test)]
+mod close_unsettled_marker_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn marker_roundtrip_reports_content_and_removes_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(CLOSE_COMPACTION_UNSETTLED_MARKER);
+
+        write_close_compaction_unsettled_marker(&path, 128, 128).unwrap();
+        assert!(path.exists());
+
+        let body = take_close_compaction_unsettled_marker(&path).unwrap();
+        assert_eq!(body.as_deref(), Some("passes=128\npass_limit=128\n"));
+        assert!(!path.exists(), "marker must be consumed on open");
+
+        assert!(take_close_compaction_unsettled_marker(&path)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn marker_path_is_derived_from_series_index_parent() {
+        let base = Path::new("/data/tsink/series_index.bin");
+        assert_eq!(
+            close_compaction_marker_path(Some(base)),
+            Some(PathBuf::from("/data/tsink/.close-compaction-unsettled"))
+        );
+        assert_eq!(close_compaction_marker_path(None), None);
     }
 }

@@ -2306,3 +2306,36 @@ fn sentinel_write_failure_rolls_back_marker_and_sentinels() {
     assert!(source_roots[0].join("manifest.bin").exists());
     assert!(output_root.join("manifest.bin").exists());
 }
+
+/// R-7：L2 收敛扫描遇单个损坏段必须跳过并计数；L0/L1 路径仍保持 fail-fast。
+#[test]
+fn l2_survey_skips_corrupt_segment_and_counts_it() {
+    let temp_dir = TempDir::new().unwrap();
+    let registry = SeriesRegistry::new();
+    let series_id = registry
+        .resolve_or_insert("r7.survey", &[Label::new("host", "l2-survey")])
+        .unwrap()
+        .series_id;
+    write_level_segment(&temp_dir, 2, 1, series_id, &registry, &[(1, 1.0)]);
+
+    let corrupt = temp_dir
+        .path()
+        .join("segments")
+        .join("L2")
+        .join("seg-corrupt");
+    fs::create_dir_all(&corrupt).unwrap();
+    fs::write(corrupt.join("manifest.bin"), b"not-a-manifest").unwrap();
+
+    let counter = AtomicU64::new(0);
+    let candidates =
+        super::planning::load_level_compaction_candidates(temp_dir.path(), 2, Some(&counter))
+            .expect("L2 survey must tolerate one corrupt segment");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+    let fail_fast = super::planning::load_level_compaction_candidates(temp_dir.path(), 2, None);
+    assert!(
+        fail_fast.is_err(),
+        "without tolerance the same corrupt manifest must fail the survey"
+    );
+}

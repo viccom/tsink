@@ -1,6 +1,6 @@
 # 稳定性 / 资源平稳 / 读写路径硬化计划（2026-12-02）
 
-> 状态：**P0 已实施（工作树，未提交）**；P1/P2 待排期。
+> 状态：**P0 已提交（`8093b97`）；P1 已实施（工作树，待提交）**；P2 待排期。
 > 约束：不改变 tsink 的主设计思想——WAL-first、segment/block 不可变、catalog 派生缓存、
 > 可见性栅栏、L0/L1/L2 分层压实、tiered storage。只做增量硬化与可观测性补强。
 > 依据：`docs/research/2026-11-03-edge-hardening-review.md` + `docs/plans/2026-11-25-visibility-fence-read-deadlock.md`
@@ -29,18 +29,19 @@
 | R-9 | `CatalogPersistMemo::from_disk` 只恢复 `next_seq`，delta 数/字节数每次重启从 0 起算，可跨会话累积到约 2 倍上限 | 启动时统计 `seq > checkpoint_seq` 的 delta 文件数与字节数，恢复 `deltas_since_checkpoint` / `delta_bytes_since_checkpoint` | 新增 `catalog_persist_memo_restores_unabsorbed_delta_counters` |
 | X-6 | `CatalogLruMap::get` 在全局锁内 `clone()` 整个 `Vec<PersistedSeries>`，高段数下每拍 delta 指纹重算会产生锁内分配/拷贝 | 缓存值改 `Arc<Vec<PersistedSeries>>`；命中只做引用计数递增；指纹计算在锁外借用切片 | 新增 Arc 指针相等断言；全量 lib 643 测 |
 
-## 3. P1：下一批（建议，需确认后再动）
+## 3. P1：已实施（2026-12-03）
 
-1. **close 上限计数外露**：当前只有 `warn!`。若要进 `/metrics`/observability snapshot，需要同步
-   `CompactionObservabilitySnapshot` 与 `tsink-uniffi` 类型，属于公共 API 增量；单独一批做。
-2. **R-5 series 预算估算**：`estimated_series_bytes` 未计 `HashMap` 节点、`PathBuf` 堆分配、
-   分配器粒度，实际足迹可达预算 ~2x。建议按实测校准系数，并补 soak 断言。
-3. **R-6 指纹重算成本**：每笔 delta 全量重算 series 指纹是 O(series)；高基数部署下可评估
-   「按段增量指纹」或「可交换哈希」，但会触及 catalog 格式/启动校验，需单独设计。
-4. **R-7 L2 survey 失败隔离**：单个 L2 manifest 损坏会拖停整轮 compaction；可把 L2 候选扫描
-   改为逐段容错 + 计数，不影响 L0/L1。
-5. **C-17 残余工作可见性**：close 到上限后，建议在下次 open 时输出「上次 close 未收敛」日志，
-   避免残余 backlog 被静默带入新会话。
+1. **close 上限计数外露**：新增 `CompactionObservabilitySnapshot::close_pass_limit_hits_total`
+   与 `tsink_compaction_close_pass_limit_hits_total`，同步 `tsink-uniffi`。
+2. **R-5 series 预算估算**：`estimated_series_bytes` 计入分配器头/对齐、每分配载荷和缓存条目
+   固定开销；新增 `catalog_cache_series_bytes` 观测与 soak 断言（≤ 预算）。
+3. **R-6 指纹重算成本**：按段缓存「排序索引 + 规范编码字节」，指纹改为按 `series_id` k 路归并；
+   最终哈希输入逐字节不变（不触及 catalog 格式）。真正 O(1) 的增量哈希仍需可交换哈希 + 格式
+   版本，列为后续设计项。
+4. **R-7 L2 survey 失败隔离**：L2 收敛扫描遇单段 manifest 损坏/层级不符/不可读时告警、计数并
+   跳过；L0/L1 仍 fail-fast。计数经 `tsink_compaction_l2_survey_skipped_corrupt_total` 外露。
+5. **C-17 残余工作可见性**：close 未收敛时写 `.close-compaction-unsettled` 标记；下次 open
+   读取并告警后删除（诊断用途，不参与恢复正确性）。
 
 ## 4. P2：读 / 写路径优化候选（研究驱动）
 

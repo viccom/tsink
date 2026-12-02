@@ -107,6 +107,13 @@ impl StorageObservabilityCounters {
         }
     }
 
+    /// C-17：记录一次 close 压实到达拍数上限仍未收敛。
+    pub(super) fn record_close_compaction_pass_limit_hit(&self) {
+        self.compaction
+            .close_pass_limit_hits_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn record_compaction_error(&self, duration_nanos: u64) {
         self.compaction.runs_total.fetch_add(1, Ordering::Relaxed);
         self.compaction.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -306,6 +313,9 @@ pub(super) struct CompactionObservabilityCounters {
     /// background ticks, so this grows gradually on instances with a legacy
     /// L2 segment surplus.
     pub(super) l2_to_l2_runs_total: AtomicU64,
+    /// C-17：close 压实跑满拍数上限仍未收敛的次数。大于 0 表示关闭时仍有
+    /// 压实残余，已留给下次 open/后台拍继续处理（不是数据丢失）。
+    pub(super) close_pass_limit_hits_total: AtomicU64,
 }
 
 #[derive(Default)]

@@ -602,6 +602,8 @@ impl From<tsink_core::CompactionObservabilitySnapshot> for UCompactionObservabil
             source_points_total: snapshot.source_points_total,
             output_points_total: snapshot.output_points_total,
             duration_nanos_total: snapshot.duration_nanos_total,
+            close_pass_limit_hits_total: snapshot.close_pass_limit_hits_total,
+            l2_survey_skipped_corrupt_total: snapshot.l2_survey_skipped_corrupt_total,
         }
     }
 }

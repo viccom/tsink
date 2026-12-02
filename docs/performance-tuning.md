@@ -329,6 +329,8 @@ Both caches are LRU (touch-order refresh, bulk eviction to a 3/4 watermark), and
 
 When the cache is over its byte budget and an entry's own estimated size already exceeds that budget, the oversized entry is evicted ahead of smaller entries (oldest-first within the oversized class, then normal LRU). The last resident entry is always retained, so a single oversized entry may temporarily exceed the budget, but it can never clear the rest of the cache and leave it permanently collapsed to one slot.
 
+The series-cache budget is charged against a calibrated estimate: payload bytes plus allocator headers/alignment, the ordered-index and canonical-encoding fingerprint parts, and a fixed per-cache-entry allowance for the map slot and path key. `catalog_cache_series_bytes` reports this estimate; the soak gate asserts it stays within `catalog_series_cache_bytes`.
+
 ### Recommended values
 
 - **Keep the defaults** — they are the tested configuration and the regression gate below runs against them.

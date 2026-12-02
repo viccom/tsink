@@ -257,7 +257,14 @@ impl Compactor {
 
         // Survey the level from manifests only (one lightweight read per
         // segment), then defer the full payload load to the selected window.
-        let mut candidates = load_level_compaction_candidates(&self.data_path, source_level)?;
+        // R-7：只有 L2 收敛扫描逐段容错；L0/L1 仍 fail-fast（损坏段会
+        // 直接影响主链路的合并结果，不能静默跳过）。
+        let mut candidates = load_level_compaction_candidates(
+            &self.data_path,
+            source_level,
+            (transition == LevelTransition::L2ToL2)
+                .then_some(&self.l2_survey_skipped_corrupt_total),
+        )?;
 
         if transition == LevelTransition::L2ToL2 {
             return self.try_compact_l2_convergence(count_trigger, candidates, tombstones);
@@ -407,6 +414,7 @@ impl Compactor {
 pub(super) fn load_level_compaction_candidates(
     base: &Path,
     level: u8,
+    skip_corrupt: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<SegmentSelectionMeta>> {
     let expected_level_dir = format!("L{level}");
     let mut candidates = Vec::new();
@@ -426,26 +434,57 @@ pub(super) fn load_level_compaction_candidates(
         match read_segment_manifest(&root) {
             Ok(manifest) => {
                 if manifest.level != level {
-                    return Err(segment_validation_error(
+                    let err = segment_validation_error(
                         &root,
                         SegmentValidationContext::Compaction,
                         &format!(
                             "segment directory level mismatch: stored under L{level}, manifest says L{}",
                             manifest.level
                         ),
-                    ));
+                    );
+                    if let Some(counter) = skip_corrupt {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            segment = %root.display(),
+                            error = %err,
+                            "skipping corrupt segment during L2 convergence survey"
+                        );
+                        continue;
+                    }
+                    return Err(err);
                 }
                 candidates.push(SegmentSelectionMeta { root, manifest });
             }
             Err(err) if is_not_found_error(&err) => continue,
             Err(TsinkError::DataCorruption(details)) => {
-                return Err(segment_validation_error(
-                    &root,
-                    SegmentValidationContext::Compaction,
-                    &details,
-                ));
+                let err =
+                    segment_validation_error(&root, SegmentValidationContext::Compaction, &details);
+                if let Some(counter) = skip_corrupt {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        segment = %root.display(),
+                        error = %err,
+                        "skipping corrupt segment during L2 convergence survey"
+                    );
+                    continue;
+                }
+                return Err(err);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                // R-7：L2 收敛是可选的后台进度工作。除 NotFound（正常消失）
+                // 外的任何单段读取错误都不应拖停整轮扫描；L0/L1 没有
+                // `skip_corrupt`，仍在这里 fail-fast。
+                if let Some(counter) = skip_corrupt {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        segment = %root.display(),
+                        error = %err,
+                        "skipping unreadable segment during L2 convergence survey"
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
         }
     }
 

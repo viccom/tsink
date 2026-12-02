@@ -234,6 +234,8 @@ pub struct UCompactionObservabilitySnapshot {
     pub source_points_total: u64,
     pub output_points_total: u64,
     pub duration_nanos_total: u64,
+    pub close_pass_limit_hits_total: u64,
+    pub l2_survey_skipped_corrupt_total: u64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
